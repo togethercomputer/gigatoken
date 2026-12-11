@@ -177,6 +177,7 @@ pub(crate) fn batch_masks(
             n: n64,
             hi: 0,
             ap: ap64,
+            cont: 0,
         };
 
         // Any non-ASCII byte in the batch — or within the two carry bytes
@@ -188,6 +189,7 @@ pub(crate) fn batch_masks(
         {
             let mut am = am;
             am.hi = mask::movemask64(hiv[0], hiv[1], hiv[2], hiv[3]);
+            am.cont = mask::cont_bytes_neon(p);
             return family_extended_masks(bytes, scan, digits3, class, am);
         }
 
@@ -299,6 +301,8 @@ fn family_extended_masks(
         // scan + 70 <= len batch guard covers pos + 3 <= len.
         let (c1, j1, e1) = unsafe { mask::char_through(bytes, scan, class) };
         let pb = bytes[scan - 1];
+        // SAFETY: j1 < scan, within the batch guard.
+        cl.ill = pb >= 0x80 && !unsafe { mask::straddle_ok(bytes, scan, j1, e1) };
         let chm = if e1 > scan { (1u64 << (e1 - scan)) - 1 } else { 0 };
         cl.cont = chm;
         let c2v = if j1 == 0 {
@@ -306,7 +310,11 @@ fn family_extended_masks(
         } else {
             // SAFETY: j1 > 0 just checked, and j1 < scan keeps the decode
             // within the classifier's scan + 70 <= len batch guard.
-            let c2c = unsafe { mask::char_through(bytes, j1, class) }.0;
+            let (c2c, j2, e2) = unsafe { mask::char_through(bytes, j1, class) };
+            if bytes[j1 - 1] >= 0x80 {
+                // SAFETY: j2 < j1, within the batch guard.
+                cl.ill |= e2 != j1 || !unsafe { mask::straddle_ok(bytes, j1, j2, e2) };
+            }
             u64::from(bytes[j1 - 1] == b' ' || c2c == CharClass::Other)
         };
         let mut c = Carries::default();
@@ -367,7 +375,9 @@ fn family_extended_masks(
     uni.cont |= cl.cont;
     uni.resid |= cl.resid;
 
-    family_algebra(bytes, scan, digits3, am, cr, uni)
+    let (ill, assumed, cont) = (cl.ill | uni.ill, uni.cont, am.cont);
+    let masks = family_algebra(bytes, scan, digits3, am, cr, uni);
+    mask::poison_ill_formed(masks, ill, assumed, cont)
 }
 
 /// The scheme family's shared u64 boundary algebra over per-byte class

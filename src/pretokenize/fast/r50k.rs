@@ -111,7 +111,8 @@ fn batch_masks(bytes: &[u8], scan: usize) -> (u64, u64) {
         let hi_any = vorrq_u8(vorrq_u8(hiv[0], hiv[1]), vorrq_u8(hiv[2], hiv[3]));
         if vmaxvq_u8(hi_any) != 0 {
             let hi64 = mask::movemask64(hiv[0], hiv[1], hiv[2], hiv[3]);
-            return extended_masks(bytes, scan, lb, db, s64, wsa, hi64, ap64);
+            let cont64 = mask::cont_bytes_neon(p);
+            return extended_masks(bytes, scan, lb, db, s64, wsa, hi64, ap64, cont64);
         }
 
         ascii_batch_algebra(bytes, scan, lb, db, s64, wsa, ap64)
@@ -156,7 +157,9 @@ unsafe fn batch_masks_x86<const AVX512: bool>(bytes: &[u8], scan: usize) -> (u64
     if am.hi != 0 {
         // SAFETY: both detected tiers include the BMI1/BMI2/LZCNT/POPCNT
         // bit features `extended_masks` re-declares (fn contract).
-        return unsafe { extended_masks(bytes, scan, am.l, am.d, am.s, wsa, am.hi, am.ap) };
+        return unsafe {
+            extended_masks(bytes, scan, am.l, am.d, am.s, wsa, am.hi, am.ap, am.cont)
+        };
     }
     ascii_batch_algebra(bytes, scan, am.l, am.d, am.s, wsa, am.ap)
 }
@@ -184,6 +187,15 @@ fn ascii_batch_algebra(
     let (pl, pd, ps, pws, po) = if scan == 0 {
         (0, 0, 0, 0, 0)
     } else {
+        if bytes[scan - 1] >= 0x80 {
+            // SAFETY: scan > 0, and the classifier's scan + 70 <= len
+            // batch guard covers char_through's pos + 3 <= len.
+            let (_, lead, end) = unsafe { mask::char_through(bytes, scan, unicode::class_of) };
+            // SAFETY: as above (lead < scan).
+            if end != scan || !unsafe { mask::straddle_ok(bytes, scan, lead, end) } {
+                return mask::ILL_FORMED;
+            }
+        }
         carries_at(bytes, scan)
     };
 
@@ -284,6 +296,7 @@ fn extended_masks(
     ws64: u64,
     hi64: u64,
     ap64: u64,
+    cont64: u64,
 ) -> (u64, u64) {
     let wsa = ws64;
 
@@ -305,7 +318,9 @@ fn extended_masks(
     } else {
         // SAFETY: scan > 0 on this branch, and the classifier's
         // scan + 70 <= len batch guard covers pos + 3 <= len.
-        let (cls, _lead, end) = unsafe { mask::char_through(bytes, scan, class) };
+        let (cls, lead, end) = unsafe { mask::char_through(bytes, scan, class) };
+        // SAFETY: as above (lead < scan).
+        claim.ill = !unsafe { mask::straddle_ok(bytes, scan, lead, end) };
         let chm = if end > scan { (1u64 << (end - scan)) - 1 } else { 0 };
         claim.cont = chm;
         match cls {
@@ -408,7 +423,7 @@ fn extended_masks(
         }
     }
 
-    (boundary & !bad, bad)
+    mask::poison_ill_formed((boundary & !bad, bad), claim.ill | uni.ill, contm, cont64)
 }
 
 /// `(pl, pd, ps, pws, po)` boundary carries for the char ending at

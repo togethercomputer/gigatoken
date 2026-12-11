@@ -518,6 +518,8 @@ struct OUni {
     han: u64,
     /// Lead bits of the `han` chars.
     han_leads: u64,
+    /// Ill-formed UTF-8 met (see `mask::UniClasses::ill`).
+    ill: bool,
 }
 
 /// Boundary carries from the chars before the batch (o200k variant of the
@@ -739,7 +741,9 @@ unsafe fn classify_uni_o200k<const HAN: bool>(bytes: &[u8], scan: usize, mut m: 
         m &= m - 1;
         let b = bytes[scan + i];
         if b < 0xC2 {
-            u.resid |= 1 << i; // stray continuation byte (invalid UTF-8)
+            // Stray continuation byte or overlong lead (invalid UTF-8).
+            u.resid |= 1 << i;
+            u.ill = true;
             continue;
         }
         let l = if b < 0xE0 {
@@ -754,6 +758,8 @@ unsafe fn classify_uni_o200k<const HAN: bool>(bytes: &[u8], scan: usize, mut m: 
         // SAFETY: scan + 70 <= len (this fn's contract), i <= 63, so
         // scan + i + 4 <= len even for a 4-byte lead at bit 63.
         let (cp, _) = unsafe { decode_cp_inbounds(bytes, scan + i) };
+        // SAFETY: as above.
+        u.ill |= l != 2 && unsafe { mask::wide_cp_ill(bytes, scan + i, l, cp) };
         match family_class_of::<HAN>(cp) {
             // Han letters: their own run class (see OUni::han). Han
             // numerals fall to the Number arm (whose resid already defers
@@ -885,6 +891,8 @@ fn o200k_extended_masks<
         // A multi-byte char within two bytes of the batch start.
         // SAFETY: scan > 0, and the batch guard covers pos + 3 <= len.
         let (c1, h1, j1, e1) = unsafe { char_through_o200k::<HAN>(bytes, scan) };
+        // SAFETY: j1 < scan, within the batch guard.
+        cl.ill = bytes[scan - 1] >= 0x80 && !unsafe { mask::straddle_ok(bytes, scan, j1, e1) };
         let chm = if e1 > scan { (1u64 << (e1 - scan)) - 1 } else { 0 };
         cl.cont = chm;
         let (c2v, c2_defer) = if j1 == 0 {
@@ -897,7 +905,11 @@ fn o200k_extended_masks<
             }
         } else {
             // SAFETY: j1 > 0, j1 < scan keeps the decode in the guard.
-            let (c2c, h2, _, _) = unsafe { char_through_o200k::<HAN>(bytes, j1) };
+            let (c2c, h2, j2, e2) = unsafe { char_through_o200k::<HAN>(bytes, j1) };
+            if bytes[j1 - 1] >= 0x80 {
+                // SAFETY: j2 < j1, within the batch guard.
+                cl.ill |= e2 != j1 || !unsafe { mask::straddle_ok(bytes, j1, j2, e2) };
+            }
             (
                 u64::from(
                     bytes[j1 - 1] == b' '
@@ -1002,7 +1014,9 @@ fn o200k_extended_masks<
     uni.mk |= cl.mk;
     uni.han |= cl.han;
 
-    o200k_algebra::<CONTRACTIONS, DIGITS3, SLASH, HAN>(bytes, scan, am, ax, cr, uni)
+    let (ill, assumed, cont) = (cl.ill | uni.ill, uni.cont, am.cont);
+    let masks = o200k_algebra::<CONTRACTIONS, DIGITS3, SLASH, HAN>(bytes, scan, am, ax, cr, uni);
+    mask::poison_ill_formed(masks, ill, assumed, cont)
 }
 
 /// The o200k family's shared u64 boundary algebra over per-byte class
@@ -1373,6 +1387,7 @@ pub(crate) fn batch_masks<
             n: n64,
             hi: 0,
             ap: ap64,
+            cont: 0,
         };
         let ax = OAsciiExtra { up: u64_, sl: sl64 };
 
@@ -1383,6 +1398,7 @@ pub(crate) fn batch_masks<
         {
             let mut am = am;
             am.hi = mask::movemask64(hiv[0], hiv[1], hiv[2], hiv[3]);
+            am.cont = mask::cont_bytes_neon(p);
             return o200k_extended_masks::<CONTRACTIONS, DIGITS3, SLASH, HAN>(bytes, scan, am, ax);
         }
 

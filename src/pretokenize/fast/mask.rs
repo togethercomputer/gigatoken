@@ -169,6 +169,32 @@ pub(crate) struct AsciiMasks {
     pub hi: u64,
     /// ASCII apostrophes.
     pub ap: u64,
+    /// UTF-8 continuation bytes (0x80..=0xBF): the extended classifiers'
+    /// well-formedness check.
+    pub cont: u64,
+}
+
+/// [`AsciiMasks::cont`] for `p[..64]`, for the NEON front-ends that
+/// movemask lazily on the extended path.
+///
+/// # Safety
+///
+/// `p[..64]` is readable.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub(crate) unsafe fn cont_bytes_neon(p: *const u8) -> u64 {
+    use std::arch::aarch64::*;
+    // SAFETY: p[..64] is readable (this fn's contract); NEON is baseline
+    // on aarch64.
+    unsafe {
+        let c = |i: usize| {
+            vcltq_s8(
+                vreinterpretq_s8_u8(vld1q_u8(p.add(16 * i))),
+                vdupq_n_s8(-64),
+            )
+        };
+        movemask64(c(0), c(1), c(2), c(3))
+    }
 }
 
 /// Classify `bytes[scan..scan+64]` (requires `scan + 64 <= bytes.len()`).
@@ -211,6 +237,7 @@ pub(crate) fn ascii_masks(bytes: &[u8], scan: usize) -> AsciiMasks {
             n: movemask64(n[0], n[1], n[2], n[3]),
             hi: movemask64(hi[0], hi[1], hi[2], hi[3]),
             ap: movemask64(ap[0], ap[1], ap[2], ap[3]),
+            cont: cont_bytes_neon(p),
         }
     }
 }
@@ -250,7 +277,8 @@ pub(crate) fn ascii_masks_avx512(bytes: &[u8], scan: usize) -> AsciiMasks {
         ) & !n;
         let hi = _mm512_movepi8_mask(v) as u64;
         let ap = _mm512_cmpeq_epi8_mask(v, _mm512_set1_epi8(b'\'' as i8));
-        AsciiMasks { l, d, s, wt, n, hi, ap }
+        let cont = _mm512_cmplt_epi8_mask(v, _mm512_set1_epi8(-64));
+        AsciiMasks { l, d, s, wt, n, hi, ap, cont }
     }
 }
 
@@ -323,7 +351,10 @@ pub(crate) fn ascii_masks_avx2(bytes: &[u8], scan: usize) -> AsciiMasks {
         let hi = mm(v0, v1); // vpmovmskb takes the sign bit directly
         let apc = _mm256_set1_epi8(b'\'' as i8);
         let ap = mm(_mm256_cmpeq_epi8(v0, apc), _mm256_cmpeq_epi8(v1, apc));
-        AsciiMasks { l, d, s, wt, n, hi, ap }
+        // Signed: 0x80..=0xBF are exactly the bytes below -64.
+        let c64 = _mm256_set1_epi8(-64);
+        let cont = mm(_mm256_cmpgt_epi8(c64, v0), _mm256_cmpgt_epi8(c64, v1));
+        AsciiMasks { l, d, s, wt, n, hi, ap, cont }
     }
 }
 
@@ -399,6 +430,67 @@ pub(crate) unsafe fn char_through(
     (class(cp), j, j + l)
 }
 
+/// Is the char led by `bytes[j]` well-formed UTF-8: a multi-byte lead
+/// followed by its continuation bytes, with no overlong, surrogate or
+/// beyond-U+10FFFF encoding? False for ASCII and continuation bytes.
+///
+/// Branch-free for the classify loops: a continuation-bit test on one
+/// unaligned load, and a range test on the lead and first continuation
+/// byte (where every out-of-range encoding shows).
+///
+/// # Safety
+///
+/// `j + 4 <= bytes.len()` (unchecked read; the batch classifiers'
+/// `scan + 70 <= len` guard covers every call site).
+#[inline(always)]
+pub(crate) unsafe fn char_ok(bytes: &[u8], j: usize) -> bool {
+    // SAFETY: j + 4 <= len (this fn's contract).
+    let w = u32::from_le(unsafe { bytes.as_ptr().add(j).cast::<u32>().read_unaligned() });
+    // Lead and first continuation byte, in sequence order.
+    let k = ((w & 0xFF) << 8) | ((w >> 8) & 0xFF);
+    let (cont_mask, in_range): (u32, bool) = if k < 0xE000 {
+        (0x0000_C000, k >= 0xC200)
+    } else if k < 0xF000 {
+        (0x00C0_C000, k >= 0xE0A0 && k.wrapping_sub(0xEDA0) >= 0x20)
+    } else {
+        (0xC0C0_C000, k.wrapping_sub(0xF090) <= 0xF48F - 0xF090)
+    };
+    (w & cont_mask == cont_mask & 0x8080_8000) & in_range
+}
+
+/// Is the 3- or 4-byte char (length `l`, decoded `cp`) led by `bytes[j]`
+/// ill-formed, given continuation bytes already checked against
+/// [`AsciiMasks::cont`]? For 3-byte chars that leaves the overlong and
+/// surrogate ranges, testable on `cp`; 4-byte chars (rare) take the full
+/// [`char_ok`], since the decode clamps beyond-U+10FFFF values.
+///
+/// # Safety
+///
+/// As [`char_ok`].
+#[inline(always)]
+pub(crate) unsafe fn wide_cp_ill(bytes: &[u8], j: usize, l: usize, cp: u32) -> bool {
+    if l == 3 {
+        cp < 0x800 || cp.wrapping_sub(0xD800) < 0x800
+    } else {
+        // SAFETY: forwarded from this fn's contract.
+        !unsafe { char_ok(bytes, j) }
+    }
+}
+
+/// Is the char containing byte `pos - 1` (non-ASCII; lead `j` and end
+/// `end` from [`char_through`]) well-formed, with `pos - 1` inside it?
+/// Its bytes at or past `pos` are claimed by the batch at `pos`, so the
+/// classify loop never visits them.
+///
+/// # Safety
+///
+/// As [`char_ok`] for `j` (`char_through`'s own contract covers it).
+#[inline(always)]
+pub(crate) unsafe fn straddle_ok(bytes: &[u8], pos: usize, j: usize, end: usize) -> bool {
+    // SAFETY: forwarded from this fn's contract.
+    pos - j <= 4 && end >= pos && unsafe { char_ok(bytes, j) }
+}
+
 /// Per-byte class masks for a batch's unicode chars, classified with the
 /// packed table (`unicode::class_of`) — the same lookup the scalar paths
 /// do. Every byte of a classified char carries the char's class, so
@@ -430,6 +522,10 @@ pub(crate) struct UniClasses {
     /// bytes. Class masks stay truthful for these bytes so neighbors'
     /// algebra is exact; callers turn `resid` into bad zones (±1 smear).
     pub resid: u64,
+    /// A stray continuation byte, an invalid lead or an out-of-range code
+    /// point was met (continuation bytes are the caller's check, see
+    /// [`poison_ill_formed`]).
+    pub ill: bool,
 }
 
 /// Classify every unicode char whose lead bit is in `m` (typically
@@ -471,7 +567,9 @@ pub(crate) unsafe fn classify_uni_chars<const NUMBERS: bool, const LEADS: bool>(
             // non-ASCII char in western corpora, so this branch predicts
             // taken and skips the length ladder + general decode.
             if b < 0xC2 {
-                u.resid |= 1 << i; // stray continuation byte (invalid UTF-8)
+                // Stray continuation byte or overlong lead (invalid UTF-8).
+                u.resid |= 1 << i;
+                u.ill = true;
                 continue;
             }
             let lead = 1u64 << i;
@@ -514,6 +612,8 @@ pub(crate) unsafe fn classify_uni_chars<const NUMBERS: bool, const LEADS: bool>(
         // SAFETY: scan + 70 <= len (this fn's # Safety contract), i <= 63,
         // so scan + i + 4 <= len even for a 4-byte lead at bit 63.
         let (cp, _) = unsafe { decode_cp_inbounds(bytes, scan + i) };
+        // SAFETY: as above.
+        u.ill |= unsafe { wide_cp_ill(bytes, scan + i, l, cp) };
         match class(cp) {
             CharClass::Letter => u.l |= chm,
             CharClass::Number => {
@@ -675,12 +775,43 @@ pub(crate) const X86_TIER_AVX2: u8 = 1;
 pub(crate) const X86_TIER_AVX512: u8 = 2;
 pub(crate) const X86_TIER_AVX512_VBMI2: u8 = 3;
 
+/// `batch_masks` result for a batch whose classification met ill-formed
+/// UTF-8 (see [`MaskState`]). Never a real mask pair: every scheme
+/// returns disjoint `usable`/`bad` bits.
+pub(crate) const ILL_FORMED: (u64, u64) = (u64::MAX, u64::MAX);
+
+/// `masks`, or [`ILL_FORMED`] (branch-free) when the batch's
+/// classification met ill-formed UTF-8: `ill` (the classifiers' lead,
+/// code-point and straddling-char findings), or a byte classified as a
+/// continuation byte (`assumed`) that is not one (`cont`, from
+/// [`AsciiMasks::cont`]).
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[inline(always)]
+pub(crate) fn poison_ill_formed(
+    masks: (u64, u64),
+    ill: bool,
+    assumed: u64,
+    cont: u64,
+) -> (u64, u64) {
+    let poison = 0u64.wrapping_sub(u64::from(ill | (assumed & !cont != 0)));
+    (masks.0 | poison, masks.1 | poison)
+}
+
 /// Scheme-agnostic mask-scanner state: pops trusted boundary bits, walks
 /// bad zones through the scheme's scalar `advance`, runs the buffer tail
 /// scalar, and precomputes one batch ahead so the SIMD chain retires under
 /// the previous batch's pops. Without SIMD support (non-aarch64/x86_64
 /// targets, or an x86_64 CPU without AVX-512 or AVX2) `scalar_until`
 /// starts at `usize::MAX`, so every token takes the scalar path.
+///
+/// The batch classifiers assume well-formed UTF-8: on ill-formed input
+/// their char alignment can drift from `advance`'s (a lead byte at a
+/// batch edge pairs with the next batch's first byte), and the drift
+/// persists through later well-formed text. A classifier that meets an
+/// ill-formed sequence returns [`ILL_FORMED`], and batches a scalar
+/// overrun passes unclassified are checked with [`skipped_well_formed`];
+/// from either point on, every token goes through `advance`
+/// (`scalar_until = usize::MAX`).
 pub(crate) struct MaskState {
     /// Start of the pending (not yet emitted) token.
     pub pos: usize,
@@ -720,7 +851,29 @@ impl MaskState {
             pre_bad: 0,
         }
     }
+}
 
+/// Is `bytes[from..to]` — grid batches a scalar overrun passed without
+/// classifying them — well-formed UTF-8, including the chars straddling
+/// either end? `advance` walked these bytes, so an ill-formed sequence in
+/// them can leave its alignment off the classifiers' for the batches
+/// after.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cold]
+#[inline(never)]
+fn skipped_well_formed(bytes: &[u8], from: usize, to: usize) -> bool {
+    let mut start = from;
+    while start > 0 && from - start < 3 && bytes[start] & 0xC0 == 0x80 {
+        start -= 1;
+    }
+    let mut end = to;
+    while end < bytes.len() && end - to < 3 && bytes[end] & 0xC0 == 0x80 {
+        end += 1;
+    }
+    std::str::from_utf8(&bytes[start..end]).is_ok()
+}
+
+impl MaskState {
     /// Load the segment of `batch_usable` bits in [from_bit, next bad run)
     /// into `rem` and aim `scalar_until` past that bad run at the next
     /// trusted boundary (or the batch end).
@@ -732,6 +885,12 @@ impl MaskState {
         if seg_bad == 0 {
             self.rem = self.batch_usable & live;
             self.batch_bad = 0;
+        } else if self.batch_usable & self.batch_bad == u64::MAX {
+            // ILL_FORMED: scalar from the pending token to the end.
+            self.rem = 0;
+            self.batch_bad = 0;
+            self.scalar_until = usize::MAX;
+            return;
         } else {
             let nb = seg_bad.trailing_zeros();
             self.rem = self.batch_usable & live & ((1u64 << nb) - 1);
@@ -791,8 +950,15 @@ impl MaskState {
                 // `from_bit` passed to load_segment below, and every
                 // path that puts `pos` inside such a run goes through a
                 // deferral first, so those bits are never trusted.
-                while self.scan + 64 <= self.pos {
-                    self.scan += 64;
+                if self.scan + 64 <= self.pos {
+                    let skipped = self.scan;
+                    while self.scan + 64 <= self.pos {
+                        self.scan += 64;
+                    }
+                    if !skipped_well_formed(bytes, skipped, self.scan) {
+                        self.scalar_until = usize::MAX;
+                        continue;
+                    }
                 }
                 if self.scan + 64 > len {
                     // Tail: scalar to the end of the buffer.
@@ -1007,11 +1173,18 @@ static PACK_MASK_TABLE: [[u64; 2]; 16] = {
 /// scalar-overrun end), and the flatten scribble slack — 128 lanes for
 /// [`flatten_bits_avx512`]'s two unconditional 64-byte stores (the widest
 /// path; [`flatten_bits`]' 8-lane scribble is subsumed), with margin.
-/// Worst-case cursor at a flatten call: needed - 1 (= 255) at batch entry
-/// plus up to 64 in-batch boundaries already written = 319; 319 + 128 =
-/// 447 <= 464.
+/// Phase A stops harvesting once `needed` boundaries are buffered, so the
+/// cursor at a flatten call or scalar write is at most needed - 1 (= 255);
+/// 255 + 128 = 383 <= 464. Every write is bounds-checked regardless: on
+/// input the classifiers misjudge, the scalar re-walk of a dirty batch
+/// can start far behind it and emit thousands of boundaries.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 const BOUND_BUF: usize = crate::pretokenize::PRETOKEN_CHUNK + 208;
+
+/// Lanes a flatten call may write past the cursor ([`flatten_bits_avx512`]'s
+/// two 64-byte stores; [`flatten_bits`] writes at most popcount + 7).
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+const FLATTEN_SCRIBBLE: usize = 128;
 
 /// Boundary offsets are u16-relative to the fill base; a batch is only
 /// harvested while every position it can contribute (base + 63, or the
@@ -1212,18 +1385,25 @@ impl MaskState {
         // addresses are "free to recompute" to the register allocator);
         // pinning it here keeps the loop at one indexed ldp per span.
         let pack_masks: *const [u64; 2] = std::hint::black_box(PACK_MASK_TABLE.as_ptr());
+        // Past ill-formed UTF-8 (see MaskState's docs) every token comes
+        // from the scalar `advance`; carried across fills in
+        // `scalar_until`.
+        let mut scalar_only = self.scalar_until == usize::MAX;
 
         'refill: while n < PRETOKEN_CHUNK && pending < len {
             // Skip grid batches wholly behind `pending` (a direct-emitted
             // long span or a dropped overrun end can leave `scan` far
             // back); keeps `resume - base <= 63` for every batch below.
             if pending >= scan + 64 {
+                let skipped = scan;
                 scan += 64 * ((pending - scan) / 64);
+                if !scalar_only && !skipped_well_formed(bytes, skipped, scan) {
+                    scalar_only = true;
+                }
             }
             let fill_base = pending;
             let needed = PRETOKEN_CHUNK - n;
             let mut buf = [std::mem::MaybeUninit::<u16>::uninit(); BOUND_BUF];
-            let bufp = buf.as_mut_ptr() as *mut u16;
             let mut nb = 0usize;
             // Boundary bits at or below `resume` are settled: the pending
             // token's own start, or stale run-internal bits behind a
@@ -1240,18 +1420,21 @@ impl MaskState {
                 if scan.wrapping_sub(fill_base) as isize > REL_LIMIT {
                     break; // re-base: offsets would leave the u16 window
                 }
-                if scan + 64 > len {
-                    // Scalar tail to end of input.
+                if scalar_only || scan + 64 > len {
+                    // Scalar to end of input.
                     let mut p = if nb > 0 {
-                        fill_base + unsafe { *bufp.add(nb - 1) } as usize
+                        fill_base + unsafe { buf[nb - 1].assume_init() } as usize
                     } else {
                         fill_base
                     };
                     while p < len && nb < needed {
                         p = S::advance(bytes, p);
-                        // p <= len < scan + 64, within the u16 window per
-                        // the REL_LIMIT check above.
-                        unsafe { bufp.add(nb).write((p - fill_base) as u16) };
+                        let relp = p - fill_base;
+                        if relp > u16::MAX as usize {
+                            overflow_end = Some(p);
+                            break 'harvest;
+                        }
+                        buf[nb] = std::mem::MaybeUninit::new(relp as u16);
                         nb += 1;
                     }
                     exhausted = p >= len;
@@ -1291,35 +1474,45 @@ impl MaskState {
                 };
                 let rel = base.wrapping_sub(fill_base) as u16;
                 if bad & blive == 0 {
-                    // Scribble bound: 128 lanes (VBMI2 tier) / popcount +
-                    // 7 (scalar) — see BOUND_BUF's worst-case analysis.
-                    debug_assert!(nb + if X86_TIER == X86_TIER_AVX512_VBMI2 { 128 } else { 72 } <= BOUND_BUF);
-                    nb += unsafe {
-                        flatten_bits_dispatch::<X86_TIER>(usable & ulive, rel, bufp.add(nb))
-                    };
+                    // nb < needed (loop condition): in bounds by
+                    // BOUND_BUF's sizing; the slice check enforces it.
+                    let out = buf[nb..nb + FLATTEN_SCRIBBLE].as_mut_ptr().cast();
+                    // SAFETY: `out` has FLATTEN_SCRIBBLE writable lanes.
+                    nb += unsafe { flatten_bits_dispatch::<X86_TIER>(usable & ulive, rel, out) };
                     scan = base + 64;
+                    continue;
+                }
+                if usable & bad == u64::MAX {
+                    // ILL_FORMED: scalar from the last boundary to the end.
+                    scalar_only = true;
                     continue;
                 }
                 // Dirty batch: per segment, trusted prefix bits then the
                 // scheme's scalar advance through the zone up to the next
                 // trusted boundary — load_segment's rules, emitting into
-                // the buffer.
+                // the buffer. Stops once the chunk is full: the boundaries
+                // past it would be discarded anyway.
                 loop {
+                    if nb >= needed {
+                        break 'harvest;
+                    }
                     let seg_bad = bad & blive;
                     if seg_bad == 0 {
-                        debug_assert!(nb + if X86_TIER == X86_TIER_AVX512_VBMI2 { 128 } else { 72 } <= BOUND_BUF);
+                        let out = buf[nb..nb + FLATTEN_SCRIBBLE].as_mut_ptr().cast();
+                        // SAFETY: `out` has FLATTEN_SCRIBBLE writable lanes.
                         nb += unsafe {
-                            flatten_bits_dispatch::<X86_TIER>(usable & ulive, rel, bufp.add(nb))
+                            flatten_bits_dispatch::<X86_TIER>(usable & ulive, rel, out)
                         };
                         scan = base + 64;
                         break;
                     }
                     let fb = seg_bad.trailing_zeros();
                     let prefix = usable & ulive & !(u64::MAX << fb);
-                    debug_assert!(nb + if X86_TIER == X86_TIER_AVX512_VBMI2 { 128 } else { 72 } <= BOUND_BUF);
-                    nb += unsafe { flatten_bits_dispatch::<X86_TIER>(prefix, rel, bufp.add(nb)) };
+                    let out = buf[nb..nb + FLATTEN_SCRIBBLE].as_mut_ptr().cast();
+                    // SAFETY: `out` has FLATTEN_SCRIBBLE writable lanes.
+                    nb += unsafe { flatten_bits_dispatch::<X86_TIER>(prefix, rel, out) };
                     let mut p = if nb > 0 {
-                        fill_base + unsafe { *bufp.add(nb - 1) } as usize
+                        fill_base + unsafe { buf[nb - 1].assume_init() } as usize
                     } else {
                         fill_base
                     };
@@ -1332,14 +1525,16 @@ impl MaskState {
                     // until <= base + 64 <= len, so `advance` stays in
                     // bounds; it may overrun `until` and the batch end.
                     while p < until {
+                        if nb >= needed {
+                            break 'harvest;
+                        }
                         p = S::advance(bytes, p);
                         let relp = p - fill_base;
                         if relp > u16::MAX as usize {
                             overflow_end = Some(p);
                             break 'harvest;
                         }
-                        debug_assert!(nb < BOUND_BUF);
-                        unsafe { bufp.add(nb).write(relp as u16) };
+                        buf[nb] = std::mem::MaybeUninit::new(relp as u16);
                         nb += 1;
                     }
                     if p >= base + 64 {
@@ -1349,6 +1544,9 @@ impl MaskState {
                         // bits, exactly as in next_span).
                         scan = base + 64 * ((p - base) / 64);
                         resume = p;
+                        if scan > base + 64 && !skipped_well_formed(bytes, base + 64, scan) {
+                            scalar_only = true;
+                        }
                         break;
                     }
                     // Resume inside the batch at p: same at-start/bad-bit
@@ -1385,6 +1583,8 @@ impl MaskState {
             // input slice; only a fill reaching within 16 bytes of EOF
             // routes through the careful per-span pack.
             let emit_n = nb.min(needed);
+            // buf[..emit_n] is initialized (phase A wrote nb entries).
+            let bufp = buf.as_ptr() as *const u16;
             let last_end = unsafe { *bufp.add(emit_n - 1) } as usize;
             let entries = &mut batch.entries[n..n + emit_n];
             let base_ptr = unsafe { bytes.as_ptr().add(fill_base) };
@@ -1479,7 +1679,7 @@ impl MaskState {
         self.rem = 0;
         self.batch_usable = 0;
         self.batch_bad = 0;
-        self.scalar_until = pending;
+        self.scalar_until = if scalar_only { usize::MAX } else { pending };
         self.pre_base = usize::MAX;
         n
     }

@@ -1,0 +1,25 @@
+[package]
+name = "gigatoken-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.gigatoken]
+path = ".."
+
+# Keep out of any parent workspace.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "pretokenize_bytes"
+path = "fuzz_targets/pretokenize_bytes.rs"
+test = false
+doc = false
+bench = false
