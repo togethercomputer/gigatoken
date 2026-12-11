@@ -1123,6 +1123,41 @@ mod span_source_tests {
         }
     }
 
+    /// A truncated char just before a batch that a scalar overrun skips,
+    /// broken by that batch's first byte (`E2 80 | C3 A9`): the skipped
+    /// range is well-formed from its first byte on, so the check must start
+    /// at the lead of the char containing the byte before it.
+    #[test]
+    fn broken_char_before_skipped_batch_matches_scalar() {
+        let mut b = b"a".repeat(60);
+        b.extend_from_slice(b" x\xE2\x80");
+        b.extend_from_slice("é".repeat(60).as_bytes());
+        b.extend_from_slice(b"\xC2\x80");
+        b.extend_from_slice("é".repeat(10).as_bytes());
+        b.extend_from_slice(&b" word padding".repeat(8));
+        fuzzing::check_mask_schemes(&b);
+    }
+
+    /// Truncated and stray sequences at every offset across two batch
+    /// edges, ahead of a run a scalar overrun walks across batches.
+    #[test]
+    fn broken_chars_across_batch_edges_match_scalar() {
+        let broken: [&[u8]; 7] =
+            [b"\xE2\x80", b"\xE2", b"\xF0\x9F\x98", b"\xF0\x9F", b"\xF0", b"\xC3", b"\x80"];
+        for k in 0..130 {
+            for seq in broken {
+                let mut b = b"a".repeat(k);
+                b.push(b' ');
+                b.extend_from_slice(seq);
+                b.extend_from_slice("é".repeat(60).as_bytes());
+                b.extend_from_slice(b"\xC2\x80");
+                b.extend_from_slice("é".repeat(10).as_bytes());
+                b.extend_from_slice(&b" word padding".repeat(8));
+                fuzzing::check_mask_schemes(&b);
+            }
+        }
+    }
+
     /// The ill-formed check must stay silent on well-formed text with 2-,
     /// 3- and 4-byte chars straddling every batch edge.
     #[test]

@@ -854,17 +854,21 @@ impl MaskState {
 }
 
 /// Is `bytes[from..to]` — grid batches a scalar overrun passed without
-/// classifying them — well-formed UTF-8, including the chars straddling
-/// either end? `advance` walked these bytes, so an ill-formed sequence in
-/// them can leave its alignment off the classifiers' for the batches
-/// after.
+/// classifying them — well-formed UTF-8, including the char holding
+/// `bytes[from - 1]` (straddling in, or cut short by `bytes[from]`) and the
+/// char straddling out at `to`? `advance` walked these bytes, so an
+/// ill-formed sequence in them can leave its alignment off the
+/// classifiers' for the batches after.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[cold]
 #[inline(never)]
 fn skipped_well_formed(bytes: &[u8], from: usize, to: usize) -> bool {
     let mut start = from;
-    while start > 0 && from - start < 3 && bytes[start] & 0xC0 == 0x80 {
-        start -= 1;
+    if from > 0 && bytes[from - 1] >= 0x80 {
+        start = from - 1;
+        while start > 0 && from - 1 - start < 3 && bytes[start] & 0xC0 == 0x80 {
+            start -= 1;
+        }
     }
     let mut end = to;
     while end < bytes.len() && end - to < 3 && bytes[end] & 0xC0 == 0x80 {

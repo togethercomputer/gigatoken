@@ -13,6 +13,13 @@ use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
     fuzzing::check_mask_schemes(data);
+    // The same bytes behind an ASCII prefix that moves every batch edge
+    // (the first byte picks the shift).
+    if let Some(&s) = data.first() {
+        let mut shifted = vec![b'a'; usize::from(s % 64) + 1];
+        shifted.extend_from_slice(data);
+        fuzzing::check_mask_schemes(&shifted);
+    }
     fuzzing::check_dispatch(data);
     // The per-offset checks classify a batch at every byte offset; a
     // short window keeps the exec rate up (inputs shift alignment anyway).
