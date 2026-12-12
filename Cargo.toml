@@ -126,3 +126,5 @@ harness = false
 
 [lints.rust]
 unused = "allow"
+# `fuzz/` builds the crate with `--cfg fuzzing` (cargo-fuzz).
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }

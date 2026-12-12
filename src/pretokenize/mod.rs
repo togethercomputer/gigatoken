@@ -83,14 +83,22 @@ compile_error!("gigatoken's key packing and token-lane stores assume little-endi
 /// collide, and a real key is never 0). Returns `None` for longer
 /// pretokens, which use the slice-keyed fallback map.
 ///
-/// The common path is a single unaligned 16-byte load followed by a mask,
-/// avoiding both a variable-length `memcpy` and per-byte branching. The
-/// load is only taken when it cannot cross a page boundary, so it can
-/// never touch an unmapped page; the rare near-boundary case falls back to
-/// a plain copy. Both paths produce the identical key.
+/// Gathers with a copy. A pretoken that sits in a larger buffer packs
+/// faster through [`pack_pretoken_key_in`].
 #[inline(always)]
 pub(crate) fn pack_pretoken_key(bytes: &[u8]) -> Option<u128> {
-    let n = bytes.len();
+    pack_pretoken_key_in(bytes, bytes.len())
+}
+
+/// [`pack_pretoken_key`] of `rest[..n]`, where `rest` runs from the
+/// pretoken's first byte to the end of its buffer. While 16 bytes remain in
+/// `rest` this is one unaligned 16-byte load and a mask, with neither a
+/// variable-length `memcpy` nor per-byte branching; closer to the end it
+/// copies, since a wider load would read past the allocation (undefined
+/// behavior even when masked off). Both produce the identical key.
+#[inline(always)]
+pub(crate) fn pack_pretoken_key_in(rest: &[u8], n: usize) -> Option<u128> {
+    debug_assert!(n <= rest.len());
     if n > 15 {
         return None;
     }
@@ -98,24 +106,18 @@ pub(crate) fn pack_pretoken_key(bytes: &[u8]) -> Option<u128> {
         // Empty pretokens (possible through the public API, never from a
         // pretokenizer) pack to key 0, which the short table reserves as
         // its empty sentinel — the encode loop routes key 0 to the long
-        // map. Also keeps the read below from touching a zero-length
-        // slice's dangling pointer.
+        // map.
         return Some(0);
     }
-    let p = bytes.as_ptr();
-    let low = if (p as usize) & 4095 <= 4096 - 16 {
-        // SAFETY: the offset within the (≥ 4096-byte) page is ≤ 4096 - 16,
-        // so a 16-byte read stays inside the page holding `p`, which is
-        // mapped because `p` points to at least one valid byte.
-        let v = unsafe { (p as *const u128).read_unaligned() };
+    let low = if let Some(w) = rest.first_chunk::<16>() {
+        let v = u128::from_le_bytes(*w);
         let (mask_lo, mask_hi) = pack_mask_halves(n);
         ((v as u64 & mask_lo) as u128) | ((((v >> 64) as u64 & mask_hi) as u128) << 64)
     } else {
-        // Rare: `p` is within 16 bytes of a page boundary. Gather with a
-        // plain copy (≤ 15 bytes) — correctness over speed on this cold
-        // path. Lanes past `n` stay zero, so no mask is needed.
+        // Within 16 bytes of the buffer end: gather with a plain copy
+        // (≤ 15 bytes). Lanes past `n` stay zero, so no mask is needed.
         let mut lanes = [0u8; 16];
-        lanes[..n].copy_from_slice(bytes);
+        lanes[..n].copy_from_slice(&rest[..n]);
         u128::from_le_bytes(lanes)
     };
     Some(low | ((n as u128) << 120))
@@ -441,10 +443,10 @@ pub(crate) fn fill_spans_keyed_with<'a>(
 /// - the `> 15` long-pretoken route becomes a select — for a long span the
 ///   16-byte load sits entirely inside the span, so it needs no guard, and
 ///   the select (not the mask clamp) provides the key-0 routing;
-/// - the per-span page-boundary check (mispredict-prone: ~0.4% of spans on
-///   4 KiB pages) becomes one buffer-end bound, hoisted per fill and false
-///   only for short spans starting in the last 15 bytes of `bytes` — once
-///   per input, so the branch predicts ~perfectly.
+/// - the per-span remaining-length check becomes one buffer-end bound,
+///   hoisted per fill and false only for short spans starting in the last
+///   15 bytes of `bytes` — once per input, so the branch predicts
+///   ~perfectly.
 ///
 /// Empty spans cannot occur (`next` contract: `start < end`), so the key-0
 /// route is exactly "longer than 15 bytes", as in the fallible packer.
@@ -1074,6 +1076,334 @@ mod span_source_tests {
         cases.push(v);
         for case in &cases {
             check_all_mask_schemes(case);
+        }
+    }
+
+    /// MYTH-946: a run of 2-byte lead bytes with no continuation bytes
+    /// (`C3 C3 C2 C3`) decodes as alternating "Ã" / U+0083 tokens for the
+    /// scalar walker, but every batch after the first re-pairs its edge byte
+    /// with the next batch's first byte, so the SIMD masks see one letter run
+    /// with no boundaries. A later bad zone (`80 80`) then re-walks the whole
+    /// run with `advance` from the last boundary ~40 KB back, writing one
+    /// boundary per 2-byte token into the fixed-size `BOUND_BUF` stack buffer.
+    #[test]
+    fn invalid_utf8_lead_run_matches_scalar() {
+        let mut overflow = [0xC3, 0xC3, 0xC2, 0xC3].repeat(10_000);
+        overflow.extend_from_slice(&[0x80, 0x80]);
+        overflow.extend_from_slice(&b" padding words after the run".repeat(8));
+        fuzzing::check_mask_schemes(&overflow);
+        fuzzing::check_resume(&overflow);
+        fuzzing::check_tiers(&overflow[39_000..]);
+
+        // No bad zone: the SIMD walker trusts the misaligned run outright.
+        let mut quiet = [0xC3, 0xC3, 0xC2, 0xC3].repeat(200);
+        quiet.extend_from_slice(&b" end of the line words".repeat(8));
+        fuzzing::check_mask_schemes(&quiet);
+        fuzzing::check_resume(&quiet);
+    }
+
+    /// `char_ok` agrees with std's validator on every lead / first
+    /// continuation pair, with good and bad later continuation bytes.
+    #[test]
+    fn char_ok_matches_std() {
+        for b0 in 0..=255u8 {
+            for b1 in 0..=255u8 {
+                for (b2, b3) in [(0x80, 0xBF), (0xBF, 0x80), (0x41, 0x80), (0x80, 0xC0)] {
+                    let w = [b0, b1, b2, b3];
+                    let len = match b0 {
+                        0xC0..=0xDF => 2,
+                        0xE0..=0xEF => 3,
+                        0xF0..=0xF7 => 4,
+                        _ => 1,
+                    };
+                    let want = len > 1 && std::str::from_utf8(&w[..len]).is_ok();
+                    // SAFETY: w has 4 bytes.
+                    let got = unsafe { fast::mask::char_ok(&w, 0) };
+                    assert_eq!(got, want, "{w:02X?}");
+                }
+            }
+        }
+    }
+
+    /// A truncated char just before a batch that a scalar overrun skips,
+    /// broken by that batch's first byte (`E2 80 | C3 A9`): the skipped
+    /// range is well-formed from its first byte on, so the check must start
+    /// at the lead of the char containing the byte before it.
+    #[test]
+    fn broken_char_before_skipped_batch_matches_scalar() {
+        let mut b = b"a".repeat(60);
+        b.extend_from_slice(b" x\xE2\x80");
+        b.extend_from_slice("é".repeat(60).as_bytes());
+        b.extend_from_slice(b"\xC2\x80");
+        b.extend_from_slice("é".repeat(10).as_bytes());
+        b.extend_from_slice(&b" word padding".repeat(8));
+        fuzzing::check_mask_schemes(&b);
+        fuzzing::check_resume(&b);
+    }
+
+    /// Truncated and stray sequences at every offset across two batch
+    /// edges, ahead of a run a scalar overrun walks across batches.
+    #[test]
+    fn broken_chars_across_batch_edges_match_scalar() {
+        let broken: [&[u8]; 7] =
+            [b"\xE2\x80", b"\xE2", b"\xF0\x9F\x98", b"\xF0\x9F", b"\xF0", b"\xC3", b"\x80"];
+        for k in 0..130 {
+            for seq in broken {
+                let mut b = b"a".repeat(k);
+                b.push(b' ');
+                b.extend_from_slice(seq);
+                b.extend_from_slice("é".repeat(60).as_bytes());
+                b.extend_from_slice(b"\xC2\x80");
+                b.extend_from_slice("é".repeat(10).as_bytes());
+                b.extend_from_slice(&b" word padding".repeat(8));
+                fuzzing::check_mask_schemes(&b);
+                fuzzing::check_resume(&b);
+            }
+        }
+    }
+
+    /// The ill-formed check must stay silent on well-formed text with 2-,
+    /// 3- and 4-byte chars straddling every batch edge.
+    #[test]
+    fn well_formed_utf8_never_ill_formed() {
+        let text = "Ünïcode tëxt 中文字符 \u{2003}em\u{00A0}nbsp 😀 emoji 𝐀𝐁 math, \
+                    digits ٣٤٥ 1234, marks e\u{0301}\u{0308} and 'quotes' — done.\r\n\
+                    edges \u{80}\u{7FF}\u{800}\u{D7FF}\u{E000}\u{FFFF}\u{10000}\u{10FFFF}.\n";
+        let all = text.repeat(4);
+        fuzzing::check_well_formed_batches(all.as_bytes());
+        fuzzing::check_tiers(all.as_bytes());
+        fuzzing::check_mask_schemes(all.as_bytes());
+        fuzzing::check_resume(all.as_bytes());
+    }
+
+    /// A walk resumed with `with_pos` past ill-formed UTF-8 has to stay on
+    /// the scalar path. The stray `\x80` puts r50k's `advance` a byte out of
+    /// phase (`0..4`, then each char's second byte paired with the next
+    /// char's first), while a fresh SIMD walk from 4 sees well-formed text
+    /// and returns one letter run to the end of the Cyrillic.
+    #[test]
+    fn with_pos_after_ill_formed_matches_scalar() {
+        let mut b = b"\x80".to_vec();
+        b.extend_from_slice("Ьд".repeat(40).as_bytes());
+        b.extend_from_slice(&b" padding words after the run".repeat(4));
+        fuzzing::check_resume(&b);
+        fuzzing::check_mask_schemes(&b);
+    }
+
+    /// A short pretoken at the end of an exactly sized heap buffer packs
+    /// without reading past it: AddressSanitizer flags the masked 16-byte
+    /// load a page-offset guard used to allow here.
+    #[test]
+    fn one_byte_heap_buffer_packs_in_bounds() {
+        let b = b"a".to_vec();
+        let key = Some(u128::from(b'a') | (1 << 120));
+        assert_eq!(pack_pretoken_key(&b), key);
+        assert_eq!(pack_pretoken_key_in(&b, 1), key);
+        fuzzing::check_dispatch(&b);
+        fuzzing::check_mask_schemes(&b);
+    }
+}
+
+/// Differential checks shared by the unit tests and the cargo-fuzz targets
+/// (`fuzz/`, built with `--cfg fuzzing`). Not part of the API.
+#[cfg(any(test, fuzzing))]
+#[doc(hidden)]
+pub mod fuzzing {
+    use super::*;
+
+    /// Ground truth for a mask scheme: its scalar `advance`, token by token.
+    fn scalar_spans<S: fast::mask::MaskScheme>(b: &[u8]) -> Vec<&[u8]> {
+        let mut out = Vec::new();
+        let mut p = 0;
+        while p < b.len() {
+            let e = S::advance(b, p);
+            assert!(e > p && e <= b.len(), "advance({p}) = {e} out of range");
+            out.push(&b[p..e]);
+            p = e;
+        }
+        out
+    }
+
+    /// Spans of `src` pulled through `fill_spans_keyed` (the two-phase
+    /// walker on SIMD machines).
+    fn fill_spans<'a>(mut src: impl PretokenSpans<'a>) -> Vec<&'a [u8]> {
+        let mut got = Vec::new();
+        let mut batch = SpanBatch::new();
+        loop {
+            let n = src.fill_spans_keyed(&mut batch, &|_| {});
+            // SAFETY: i < n, the count just returned by the fill.
+            got.extend((0..n).map(|i| unsafe { batch.span(i) }));
+            if n < PRETOKEN_CHUNK {
+                break;
+            }
+        }
+        got
+    }
+
+    /// For every mask scheme, the chunked fill and the iterator must both
+    /// reproduce the scalar `advance` spans of `b` (which tile `b`), on
+    /// arbitrary bytes.
+    pub fn check_mask_schemes(b: &[u8]) {
+        fn one<'a, S: fast::mask::MaskScheme, P>(b: &'a [u8], new: fn(&'a [u8]) -> P, scheme: &str)
+        where
+            P: PretokenSpans<'a> + Iterator<Item = Pretoken<'a>>,
+        {
+            let want = scalar_spans::<S>(b);
+            let filled = fill_spans(new(b));
+            assert!(
+                filled == want,
+                "{scheme}: fill diverged from scalar advance ({} vs {} spans)",
+                filled.len(),
+                want.len()
+            );
+            let iterated: Vec<&[u8]> = new(b).map(|p| p.0).collect();
+            assert!(
+                iterated == want,
+                "{scheme}: iterator diverged from scalar advance ({} vs {} spans)",
+                iterated.len(),
+                want.len()
+            );
+        }
+        use fast::{cl100k, kimi, nemotron, o200k, olmo3, qwen2, qwen3_5, r50k};
+        one::<r50k::R50kScheme, _>(b, FastR50kPretokenizer::new, "r50k");
+        one::<cl100k::Cl100kScheme, _>(b, FastCl100kPretokenizer::new, "cl100k");
+        one::<qwen2::Qwen2Scheme, _>(b, FastQwen2Pretokenizer::new, "qwen2");
+        one::<qwen3_5::Qwen35Scheme, _>(b, FastQwen35Pretokenizer::new, "qwen3_5");
+        one::<olmo3::Olmo3Scheme, _>(b, FastOlmo3Pretokenizer::new, "olmo3");
+        one::<o200k::O200kScheme, _>(b, fast::FastO200kPretokenizer::new, "o200k");
+        one::<nemotron::NemotronScheme, _>(b, fast::FastNemotronPretokenizer::new, "nemotron");
+        one::<kimi::KimiScheme, _>(b, fast::FastKimiPretokenizer::new, "kimi");
+    }
+
+    /// For every mask scheme, a walk rebuilt with `with_pos` after every
+    /// token, at the previous walk's `pos()`, must reproduce the scalar
+    /// `advance` spans of `b`.
+    pub fn check_resume(b: &[u8]) {
+        fn one<'a, S: fast::mask::MaskScheme, P>(
+            b: &'a [u8],
+            with_pos: fn(&'a [u8], usize) -> P,
+            pos: fn(&P) -> usize,
+            scheme: &str,
+        ) where
+            P: Iterator<Item = Pretoken<'a>>,
+        {
+            let want = scalar_spans::<S>(b);
+            let mut got = Vec::new();
+            let mut p = 0;
+            loop {
+                let mut it = with_pos(b, p);
+                let Some(t) = it.next() else { break };
+                got.push(t.0);
+                p = pos(&it);
+            }
+            assert!(
+                got == want,
+                "{scheme}: with_pos resume diverged from scalar advance ({} vs {} spans)",
+                got.len(),
+                want.len()
+            );
+        }
+        use fast::{
+            FastCl100kPretokenizer as Cl100k, FastKimiPretokenizer as Kimi,
+            FastNemotronPretokenizer as Nemotron, FastO200kPretokenizer as O200k,
+            FastOlmo3Pretokenizer as Olmo3, FastQwen2Pretokenizer as Qwen2,
+            FastQwen35Pretokenizer as Qwen35, FastR50kPretokenizer as R50k,
+        };
+        use fast::{cl100k, kimi, nemotron, o200k, olmo3, qwen2, qwen3_5, r50k};
+        one::<r50k::R50kScheme, _>(b, R50k::with_pos, R50k::pos, "r50k");
+        one::<cl100k::Cl100kScheme, _>(b, Cl100k::with_pos, Cl100k::pos, "cl100k");
+        one::<qwen2::Qwen2Scheme, _>(b, Qwen2::with_pos, Qwen2::pos, "qwen2");
+        one::<qwen3_5::Qwen35Scheme, _>(b, Qwen35::with_pos, Qwen35::pos, "qwen3_5");
+        one::<olmo3::Olmo3Scheme, _>(b, Olmo3::with_pos, Olmo3::pos, "olmo3");
+        one::<o200k::O200kScheme, _>(b, O200k::with_pos, O200k::pos, "o200k");
+        one::<nemotron::NemotronScheme, _>(b, Nemotron::with_pos, Nemotron::pos, "nemotron");
+        one::<kimi::KimiScheme, _>(b, Kimi::with_pos, Kimi::pos, "kimi");
+    }
+
+    /// On well-formed UTF-8 no batch classifier may report ill-formed
+    /// input, at any batch offset: a false positive is silent (the scalar
+    /// fallback is still exact) but sends the rest of the input down the
+    /// scalar path.
+    pub fn check_well_formed_batches(b: &[u8]) {
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        {
+            use fast::mask::{ILL_FORMED, MaskScheme, simd_scanner_available};
+            fn one<S: MaskScheme>(b: &[u8], scheme: &str) {
+                for scan in 0..b.len().saturating_sub(63) {
+                    assert!(
+                        S::batch_masks(b, scan) != ILL_FORMED,
+                        "{scheme}: well-formed batch at {scan} reported ill-formed"
+                    );
+                }
+            }
+            if std::str::from_utf8(b).is_err() || !simd_scanner_available() {
+                return;
+            }
+            use fast::{cl100k, kimi, nemotron, o200k, olmo3, qwen2, qwen3_5, r50k};
+            one::<r50k::R50kScheme>(b, "r50k");
+            one::<cl100k::Cl100kScheme>(b, "cl100k");
+            one::<qwen2::Qwen2Scheme>(b, "qwen2");
+            one::<qwen3_5::Qwen35Scheme>(b, "qwen3_5");
+            one::<olmo3::Olmo3Scheme>(b, "olmo3");
+            one::<o200k::O200kScheme>(b, "o200k");
+            one::<nemotron::NemotronScheme>(b, "nemotron");
+            one::<kimi::KimiScheme>(b, "kimi");
+        }
+    }
+
+    /// On x86_64 with AVX-512, the AVX2 front-end must produce the same
+    /// masks as the AVX-512 one (which the other checks exercise through
+    /// the dispatch) at every batch offset.
+    pub fn check_tiers(b: &[u8]) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            use fast::mask::{MaskScheme, avx2_scanner_available, avx512_scanner_available};
+            fn one<S: MaskScheme>(b: &[u8], scheme: &str) {
+                for scan in 0..b.len().saturating_sub(63) {
+                    // SAFETY: both tiers detected by the caller.
+                    let (wide, narrow) = unsafe {
+                        (S::batch_masks_x86::<true>(b, scan), S::batch_masks_x86::<false>(b, scan))
+                    };
+                    assert!(wide == narrow, "{scheme}: AVX2 masks differ from AVX-512 at {scan}");
+                }
+            }
+            if !(avx512_scanner_available() && avx2_scanner_available()) {
+                return;
+            }
+            use fast::{cl100k, kimi, nemotron, o200k, olmo3, qwen2, qwen3_5, r50k};
+            one::<r50k::R50kScheme>(b, "r50k");
+            one::<cl100k::Cl100kScheme>(b, "cl100k");
+            one::<qwen2::Qwen2Scheme>(b, "qwen2");
+            one::<qwen3_5::Qwen35Scheme>(b, "qwen3_5");
+            one::<olmo3::Olmo3Scheme>(b, "olmo3");
+            one::<o200k::O200kScheme>(b, "o200k");
+            one::<nemotron::NemotronScheme>(b, "nemotron");
+            one::<kimi::KimiScheme>(b, "kimi");
+        }
+    }
+
+    /// For every [`PretokenizerType`] (the encode entry points' dispatch),
+    /// the chunked fill must reproduce the iterator's spans of `b`.
+    pub fn check_dispatch(b: &[u8]) {
+        for pt in [
+            PretokenizerType::GPT2,
+            PretokenizerType::GPT4,
+            PretokenizerType::Qwen2,
+            PretokenizerType::Qwen35,
+            PretokenizerType::Olmo3,
+            PretokenizerType::DeepSeekV3,
+            PretokenizerType::O200k,
+            PretokenizerType::Nemotron,
+            PretokenizerType::Kimi,
+        ] {
+            let filled = fill_spans(pt.pretokenize(b));
+            let iterated: Vec<&[u8]> = pt.pretokenize(b).map(|p| p.0).collect();
+            assert!(
+                filled == iterated,
+                "{pt:?}: fill diverged from iterator ({} vs {} spans)",
+                filled.len(),
+                iterated.len()
+            );
         }
     }
 }
