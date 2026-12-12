@@ -614,7 +614,7 @@ mod tests {
     }
 
     fn mask_tokens<S: MaskScheme>(bytes: &[u8]) -> Vec<Vec<u8>> {
-        let mut st = MaskState::new(0);
+        let mut st = MaskState::new(bytes, 0);
         let mut out = vec![];
         while let Some((s, e)) = st.next_span::<S>(bytes) {
             out.push(bytes[s..e].to_vec());
@@ -870,7 +870,7 @@ mod tests_support {
     use crate::pretokenize::fast::qwen3_5::Qwen35Scheme;
 
     fn check_streaming<S: MaskScheme>(bytes: &[u8], scheme: &str) {
-        let mut st = MaskState::new(0);
+        let mut st = MaskState::new(bytes, 0);
         let mut pos = 0usize;
         let mut idx = 0usize;
         while pos < bytes.len() {

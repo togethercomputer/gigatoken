@@ -267,6 +267,7 @@ If you use Gigatoken in your research, please cite it as:
 * File sinks are not yet implemented in the Gigatoken API.
 * WordPiece is not yet supported.
 * SentencePiece-based tokenization is not nearly as optimized as the more common BPE tokenizers. This is low priority for now since mostly Google models/BERT style models use SentencePiece.
+* Byte inputs (`bytes`, `BytesSource`, files) that contain invalid UTF-8 are slower to tokenize. From the first ill-formed byte to the end of that document (or its next special token), pretokenization runs on a scalar fallback instead of SIMD: encoding OWT with GPT-2 on one thread ran at about half speed with a single stray byte at the start. The tokens are the same either way, and `str` inputs, which are always valid UTF-8, are unaffected. Splitting large inputs into documents confines the slowdown to the documents that contain invalid bytes.
 * Windows has not been tested much, so for now prefer using WSL.
 
 ---

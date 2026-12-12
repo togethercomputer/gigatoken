@@ -811,7 +811,8 @@ pub(crate) fn poison_ill_formed(
 /// ill-formed sequence returns [`ILL_FORMED`], and batches a scalar
 /// overrun passes unclassified are checked with [`skipped_well_formed`];
 /// from either point on, every token goes through `advance`
-/// (`scalar_until = usize::MAX`).
+/// (`scalar_until = usize::MAX`). A walk resumed at `pos` has to know
+/// whether it had fallen back, so [`MaskState::new`] checks `bytes[..pos]`.
 pub(crate) struct MaskState {
     /// Start of the pending (not yet emitted) token.
     pub pos: usize,
@@ -835,9 +836,14 @@ pub(crate) struct MaskState {
 }
 
 impl MaskState {
+    /// A walk over `bytes` from `pos`. It starts scalar-only when
+    /// `bytes[..pos]` is not well-formed UTF-8, as a walk from 0 would be by
+    /// then; that check costs O(pos), so a caller stepping through one input
+    /// should keep its state rather than resume from each position.
     #[inline]
-    pub(crate) fn new(pos: usize) -> Self {
-        let scalar_until = if simd_scanner_available() { pos } else { usize::MAX };
+    pub(crate) fn new(bytes: &[u8], pos: usize) -> Self {
+        let simd = simd_scanner_available() && (pos == 0 || prefix_well_formed(bytes, pos));
+        let scalar_until = if simd { pos } else { usize::MAX };
         Self {
             pos,
             scan: pos,
@@ -851,6 +857,12 @@ impl MaskState {
             pre_bad: 0,
         }
     }
+}
+
+#[cold]
+#[inline(never)]
+fn prefix_well_formed(bytes: &[u8], pos: usize) -> bool {
+    bytes.get(..pos).is_some_and(|p| std::str::from_utf8(p).is_ok())
 }
 
 /// Is `bytes[from..to]` — grid batches a scalar overrun passed without
@@ -1370,7 +1382,7 @@ impl MaskState {
         prefetch: &impl Fn(u64),
     ) -> usize {
         use crate::pretokenize::{
-            PRETOKEN_CHUNK, fill_span_hash, pack_pretoken_key,
+            PRETOKEN_CHUNK, fill_span_hash, pack_pretoken_key, pack_pretoken_key_in,
         };
         debug_assert!(simd_scanner_available());
         let len = bytes.len();
@@ -1649,11 +1661,12 @@ impl MaskState {
                 for (i, e) in entries.iter_mut().enumerate() {
                     let end = unsafe { *bufp.add(i) } as usize;
                     let tok_len = end - prev;
-                    let p = unsafe { base_ptr.add(prev) };
+                    // SAFETY: fill_base + prev < fill_base + end <= len, as
+                    // phase A's boundaries lie within the input.
+                    let rest = unsafe { bytes.get_unchecked(fill_base + prev..) };
+                    let p = rest.as_ptr();
                     prev = end;
-                    // SAFETY: as above for the span bounds.
-                    let span = unsafe { std::slice::from_raw_parts(p, tok_len) };
-                    let (key, hv) = match pack_pretoken_key(span) {
+                    let (key, hv) = match pack_pretoken_key_in(rest, tok_len) {
                         Some(key) => (key, fill_span_hash::<X86_CRC>(key)),
                         None => (0, 0),
                     };

@@ -47,9 +47,11 @@ impl<'a> FastNemotronPretokenizer<'a> {
     }
 
     /// Resume iteration at a byte offset previously returned by [`Self::pos`].
+    /// Validates `bytes[..pos]` as UTF-8 (O(pos)) to tell whether the walk
+    /// had fallen back to the scalar path.
     #[inline]
     pub fn with_pos(bytes: &'a [u8], pos: usize) -> Self {
-        Self { bytes, state: MaskState::new(pos) }
+        Self { bytes, state: MaskState::new(bytes, pos) }
     }
 
     /// Current position as a byte offset into the input.

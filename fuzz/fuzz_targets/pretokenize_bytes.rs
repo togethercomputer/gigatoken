@@ -1,8 +1,8 @@
 //! Arbitrary bytes through every pretokenizer: the SIMD mask scanners'
-//! chunked fill (the encode path) and iterator must match the scalar
-//! ground truth, every dispatch's fill must match its iterator, the AVX2
-//! and AVX-512 front-ends must agree, and well-formed input must never
-//! trip the ill-formed fallback.
+//! chunked fill (the encode path), iterator and `with_pos` resumes must
+//! match the scalar ground truth, every dispatch's fill must match its
+//! iterator, the AVX2 and AVX-512 front-ends must agree, and well-formed
+//! input must never trip the ill-formed fallback.
 //!
 //! cargo +nightly fuzz run pretokenize_bytes
 
@@ -20,6 +20,7 @@ fuzz_target!(|data: &[u8]| {
         shifted.extend_from_slice(data);
         fuzzing::check_mask_schemes(&shifted);
     }
+    fuzzing::check_resume(data);
     fuzzing::check_dispatch(data);
     // The per-offset checks classify a batch at every byte offset; a
     // short window keeps the exec rate up (inputs shift alignment anyway).

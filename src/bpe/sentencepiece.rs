@@ -1,5 +1,5 @@
 use crate::bpe::bpe_merge_symbols_ranked;
-use crate::pretokenize::pack_pretoken_key;
+use crate::pretokenize::{pack_pretoken_key, pack_pretoken_key_in};
 use crate::token::TokenId;
 use rustc_hash::FxBuildHasher;
 use std::borrow::Cow;
@@ -1253,7 +1253,8 @@ impl SentencePieceBPE {
                     {
                         self.encode_unit(
                             state,
-                            &bytes[unit_start..mark_pos],
+                            &bytes[unit_start..],
+                            mark_pos - unit_start,
                             virtual_prefix && first_unit,
                             RAW,
                             f,
@@ -1274,7 +1275,8 @@ impl SentencePieceBPE {
                     if safe[(prev >> 6) as usize] & (1 << (prev & 63)) != 0 {
                         self.encode_unit(
                             state,
-                            &bytes[unit_start..mark_pos],
+                            &bytes[unit_start..],
+                            mark_pos - unit_start,
                             virtual_prefix && first_unit,
                             RAW,
                             f,
@@ -1292,6 +1294,7 @@ impl SentencePieceBPE {
             self.encode_unit(
                 state,
                 &bytes[unit_start..],
+                bytes.len() - unit_start,
                 virtual_prefix && first_unit,
                 RAW,
                 f,
@@ -1299,26 +1302,29 @@ impl SentencePieceBPE {
         }
     }
 
-    /// Encode one unit through the pretoken cache; run the ranked merge only
-    /// on a miss. The cache key is the unit's bytes (raw or normalized —
-    /// byte-equal keys always encode identically), with a `b' '` prefix for
-    /// the virtual leading space.
+    /// Encode one unit, `rest[..len]`, through the pretoken cache; run the
+    /// ranked merge only on a miss. `rest` runs to the end of the chunk, so
+    /// the key can pack with one wide load. The cache key is the unit's bytes
+    /// (raw or normalized — byte-equal keys always encode identically), with
+    /// a `b' '` prefix for the virtual leading space.
     #[inline]
     fn encode_unit<F: FnMut(&[TokenId])>(
         &self,
         state: &mut EncodeState,
-        unit: &[u8],
+        rest: &[u8],
+        len: usize,
         virtual_prefix: bool,
         raw: bool,
         f: &mut F,
     ) {
+        let unit = &rest[..len];
         let packed = if virtual_prefix {
             state.key_buf.clear();
             state.key_buf.push(b' ');
             state.key_buf.extend_from_slice(unit);
             pack_pretoken_key(&state.key_buf)
         } else {
-            pack_pretoken_key(unit)
+            pack_pretoken_key_in(rest, len)
         };
         // Front cache first: one L1/L2 compare resolves Zipf-hot units.
         let mut front_idx = 0;

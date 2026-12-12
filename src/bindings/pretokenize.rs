@@ -3,14 +3,18 @@
 //! inspection and tests, not by the encode path.
 
 use crate::pretokenize;
+use crate::pretokenize::fast::mask::MaskState;
+use crate::pretokenize::fast::r50k::R50kScheme;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
 #[pyclass]
 pub(crate) struct PretokenizerIter {
-    /// Byte offset into `bytes`; the pretokenizer is stateless beyond this, so
-    /// each `__next__` resumes a fresh `FastR50kPretokenizer` at this position.
-    pos: usize,
+    /// The r50k walker over `bytes`, kept across `__next__` calls (each one
+    /// re-borrows the buffer): its state holds more than the position, and
+    /// rebuilding it at each token would forget the scalar-only fallback
+    /// after ill-formed UTF-8.
+    state: MaskState,
     bytes: Py<PyBytes>,
 }
 
@@ -22,10 +26,8 @@ impl PretokenizerIter {
 
     fn __next__<'py>(&'py mut self, py: Python<'py>) -> Option<&'py [u8]> {
         let bytes: &'py [u8] = self.bytes.as_bytes(py);
-        let mut iter = pretokenize::FastR50kPretokenizer::with_pos(bytes, self.pos);
-        let result = iter.next();
-        self.pos = iter.pos();
-        Some(result?.0)
+        let (start, end) = self.state.next_span::<R50kScheme>(bytes)?;
+        Some(&bytes[start..end])
     }
 }
 
@@ -43,7 +45,7 @@ pub(crate) fn pretokenizer_scheme(name: &str) -> PyResult<pretokenize::Pretokeni
 #[pyfunction]
 pub(crate) fn pretokenizer<'py>(text: Bound<'py, PyBytes>) -> PyResult<PretokenizerIter> {
     Ok(PretokenizerIter {
-        pos: 0,
+        state: MaskState::new(text.as_bytes(), 0),
         bytes: text.into(),
     })
 }

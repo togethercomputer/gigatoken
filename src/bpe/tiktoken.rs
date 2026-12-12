@@ -1738,7 +1738,7 @@ mod tests {
 /// `encode_with_added_tokens_flat`: packed keys, open-addressing short
 /// table, two-phase span walkers, branchless emit) against an UNCACHED
 /// reference (per-pretoken plain `bpe_merge_symbols` over the merges
-/// HashMap). Two fast tests probe `pack_pretoken_key` at every page
+/// HashMap). Two fast tests probe `pack_pretoken_key` at every buffer
 /// offset and pin the vocab-seed merge-decomposition rule. Boundary fuzz
 /// and walker edge cases live in `walker_edge` below.
 #[cfg(test)]
@@ -2074,12 +2074,12 @@ mod verify_heavy {
         );
     }
 
-    /// `pack_pretoken_key`'s unaligned-16-byte fast path vs the naive lane
-    /// copy at EVERY page offset (both branches of the page-boundary guard),
-    /// all lengths 0..=15.
+    /// `pack_pretoken_key_in`'s 16-byte load and `pack_pretoken_key`'s copy
+    /// vs the naive lane copy at EVERY offset of a buffer, up to its last
+    /// byte (where `pack_pretoken_key_in` copies too), all lengths 0..=15.
     #[test]
-    fn verify_pack_pretoken_key_all_page_offsets() {
-        use crate::pretokenize::pack_pretoken_key;
+    fn verify_pack_pretoken_key_all_offsets() {
+        use crate::pretokenize::{pack_pretoken_key, pack_pretoken_key_in};
         let mut buf = vec![0u8; 12288];
         let mut rng = XorShift64(0x0123_4567_89AB_CDEF);
         for b in buf.iter_mut() {
@@ -2088,10 +2088,9 @@ mod verify_heavy {
                 *b = 1; // avoid zero lanes masking length-tag mistakes
             }
         }
-        for start in 0..buf.len() - 16 {
-            for n in 0..=15usize {
+        for start in 0..=buf.len() {
+            for n in 0..=15.min(buf.len() - start) {
                 let span = &buf[start..start + n];
-                let key = pack_pretoken_key(span);
                 let mut lanes = [0u8; 16];
                 lanes[..n].copy_from_slice(span);
                 let naive = if n == 0 {
@@ -2099,12 +2098,9 @@ mod verify_heavy {
                 } else {
                     u128::from_le_bytes(lanes) | ((n as u128) << 120)
                 };
-                assert_eq!(
-                    key,
-                    Some(naive),
-                    "pack_pretoken_key mismatch at buf offset {start} (page offset {}), len {n}",
-                    (buf[start..].as_ptr() as usize) & 4095
-                );
+                let key = pack_pretoken_key_in(&buf[start..], n);
+                assert_eq!(key, Some(naive), "at {start}, len {n}");
+                assert_eq!(pack_pretoken_key(span), Some(naive), "copy at {start}, len {n}");
             }
         }
         // Length > 15 routes to the long map.
@@ -2507,16 +2503,11 @@ mod walker_edge {
     /// paths.
     #[test]
     fn walker_ff_run_paths_agree_under_heap_churn() {
-        // 16 spare bytes of capacity so the run is AddressSanitizer-clean:
-        // `pack_pretoken_key`'s page-guarded 16-byte load may overread the
-        // final short span within its page (by design — masked out, and
-        // never crosses into an unmapped page), which ASAN's redzones
-        // would otherwise flag on an exactly-sized allocation.
-        // Exactly-sized allocations are covered by the other tests here.
-        let mut a = Vec::with_capacity(65537 + 16);
+        // Exactly sized, so AddressSanitizer catches a read past the end.
+        let mut a = Vec::with_capacity(65537);
         a.resize(65534, 0xFFu8);
         a.extend_from_slice(b"cba"); // len 65537
-        let mut b = Vec::with_capacity(65538 + 16);
+        let mut b = Vec::with_capacity(65538);
         b.push(b' ');
         b.extend_from_slice(&a); // len 65538
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

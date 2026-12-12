@@ -487,11 +487,11 @@ impl<'a> FastR50kPretokenizer<'a> {
     }
 
     /// Resume iteration at a byte offset previously returned by [`Self::pos`].
-    /// Used by the Python bindings, which re-borrow the underlying buffer on
-    /// every `__next__` call.
+    /// Validates `bytes[..pos]` as UTF-8 (O(pos)) to tell whether the walk
+    /// had fallen back to the scalar path.
     #[inline]
     pub fn with_pos(bytes: &'a [u8], pos: usize) -> Self {
-        Self { bytes, state: MaskState::new(pos) }
+        Self { bytes, state: MaskState::new(bytes, pos) }
     }
 
     /// Current position as a byte offset into the input.
@@ -727,7 +727,7 @@ mod tests {
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     impl<'a> MaskIter<'a> {
         fn new(bytes: &'a [u8]) -> Self {
-            Self { bytes, state: MaskState::new(0) }
+            Self { bytes, state: MaskState::new(bytes, 0) }
         }
     }
 
